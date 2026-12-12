@@ -2,7 +2,10 @@
 // checks repo (see ../.github/workflows/check.yml); scripts/release.sh copies this folder there.
 //
 //   node check/installed.mjs assets <folder> <version>
-//       The folder holds the installer, its blockmap and a latest.yml that describes them.
+//       The folder holds the installer, its blockmap and a latest.yml that describes them,
+//       and they are byte for byte the files listed in CANDIDATE (see check.yml).
+//   node check/installed.mjs feed <owner/repo>
+//       The installed app looks for updates in that repository, and its key can read it.
 //   node check/installed.mjs install <Setup.exe>
 //       Runs the installer without questions and waits for the app to be in place.
 //   node check/installed.mjs expect <version>
@@ -77,22 +80,84 @@ function stopApp() {
   }
 }
 
+/** A value of a simple YAML file such as latest.yml or app-update.yml. */
+function fieldOf(text, name) {
+  const value = text.match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1].trim()
+  return value?.replace(/^['"]|['"]$/g, '')
+}
+
+async function digestOf(file, algorithm, encoding) {
+  const hash = createHash(algorithm)
+  for await (const chunk of createReadStream(file)) hash.update(chunk)
+  return hash.digest(encoding)
+}
+
+/**
+ * The files GitHub held for the release when it was uploaded, name to "sha256:…", from
+ * CANDIDATE: the release id, then id, name and checksum of each file.
+ */
+function uploadedFiles() {
+  const [, ...parts] = (process.env.CANDIDATE ?? '').split(' ')
+  const files = new Map()
+  for (let at = 0; at + 2 < parts.length; at += 3) files.set(parts[at + 1], parts[at + 2])
+  return files
+}
+
 async function assets(folder, version) {
   const setup = `FirePlan-Drafter-Setup-${version}.exe`
-  for (const name of [setup, `${setup}.blockmap`, 'latest.yml']) {
+  const names = [setup, `${setup}.blockmap`, 'latest.yml']
+  for (const name of names) {
     if (!existsSync(path.join(folder, name))) throw new Error(`The release has no ${name}.`)
   }
   const described = await readFile(path.join(folder, 'latest.yml'), 'utf8')
-  const field = (name) => described.match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1].trim()
-  if (field('version') !== version || field('path') !== setup) {
-    throw new Error(`latest.yml describes ${field('path')} ${field('version')}, not ${setup}.`)
+  if (fieldOf(described, 'version') !== version || fieldOf(described, 'path') !== setup) {
+    throw new Error(`latest.yml does not describe ${setup}.`)
   }
-  const hash = createHash('sha512')
-  for await (const chunk of createReadStream(path.join(folder, setup))) hash.update(chunk)
-  if (hash.digest('base64') !== field('sha512')) {
+  if (
+    (await digestOf(path.join(folder, setup), 'sha512', 'base64')) !== fieldOf(described, 'sha512')
+  ) {
     throw new Error('latest.yml does not match the installer beside it.')
   }
+  // What was downloaded must be what the release script uploaded and will publish: a release
+  // swapped under the tag in between must not be the one that gets tested.
+  const uploaded = uploadedFiles()
+  if (uploaded.size === 0 && process.env.GITHUB_ACTIONS) {
+    throw new Error('CANDIDATE does not say which files were uploaded.')
+  }
+  if (uploaded.size > 0) {
+    if ([...uploaded.keys()].sort().join(' ') !== [...names].sort().join(' ')) {
+      throw new Error(`The uploaded files are not ${names.join(', ')}.`)
+    }
+    for (const name of names) {
+      const sum = `sha256:${await digestOf(path.join(folder, name), 'sha256', 'hex')}`
+      if (sum !== uploaded.get(name)) throw new Error(`${name} is not the file that was uploaded.`)
+    }
+  }
   console.log(`Release ${version}: installer, blockmap and latest.yml agree.`)
+}
+
+async function feed(repo) {
+  const config = await readFile(
+    path.join(path.dirname(INSTALLED), 'resources', 'app-update.yml'),
+    'utf8'
+  )
+  const place = `${fieldOf(config, 'provider')} ${fieldOf(config, 'owner')}/${fieldOf(config, 'repo')}`
+  if (place !== `github ${repo}`) {
+    throw new Error(`The installed app looks for updates in ${place}, not in ${repo}.`)
+  }
+  const key = fieldOf(config, 'token')
+  if (!key) throw new Error('The installed app carries no key for its updates.')
+  const answer = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=1`, {
+    headers: {
+      authorization: `token ${key}`,
+      accept: 'application/vnd.github+json',
+      'user-agent': 'fireplan-drafter-check'
+    }
+  })
+  if (answer.status !== 200) {
+    throw new Error(`GitHub refused the key in the installed app (${answer.status}).`)
+  }
+  console.log(`Updates come from ${repo}, and the key in the app reads it.`)
 }
 
 async function install(setup) {
@@ -100,6 +165,17 @@ async function install(setup) {
   execFileSync(path.resolve(setup), ['/S'], { stdio: 'inherit' })
   await waitFor('the installed app', INSTALL_MS, () => existsSync(INSTALLED))
   console.log(`Installed ${installedVersion()} at ${INSTALLED}`)
+}
+
+/**
+ * Takes out what must not reach a public log: the query of any address (GitHub hands out
+ * download addresses that work for anyone until they expire) and anything shaped like a key.
+ */
+function scrub(text) {
+  return text
+    .replace(/(https?:\/\/[^\s"'?]+)\?[^\s"']*/g, '$1?…')
+    .replace(/github_pat_\w+/g, '…')
+    .replace(/\b(authorization|token)\b(["':= ]+)[^\s"',}]+/gi, '$1$2…')
 }
 
 /** The end of the app's own log, which says why an update did not arrive. */
@@ -113,7 +189,7 @@ async function printLog(app) {
       const file = path.join(folder, 'main.log')
       if (!existsSync(file)) continue
       const lines = (await readFile(file, 'utf8')).split('\n')
-      console.error(`--- ${file}\n${lines.slice(-60).join('\n')}`)
+      console.error(`--- ${file}\n${scrub(lines.slice(-60).join('\n'))}`)
       return
     }
     console.error(`No log in ${folders.join(' or ')}.`)
@@ -343,6 +419,7 @@ const MODES = {
   assets: { args: [2, 2], run: assets },
   install: { args: [1, 1], run: install },
   expect: { args: [1, 1], run: expectVersion },
+  feed: { args: [1, 1], run: feed },
   work: { args: [1, 1], run: work },
   update: { args: [2, 3], run: update }
 }

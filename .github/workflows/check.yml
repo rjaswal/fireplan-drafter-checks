@@ -12,6 +12,10 @@ run-name: Check ${{ inputs.tag }}${{ inputs.candidate == '' && ' from GitHub' ||
 # After it went out (`previous` given): a copy of the release before it updates itself from
 # GitHub, the way the copies on staff computers do.
 #
+# The logs of these runs are public. The key that reads the private repository is given only
+# to the steps that download with `gh`, never to a step that runs the app or installs
+# packages, and what the app's own log says is cleaned before it is printed.
+#
 # This file and check/ are copied here by scripts/release.sh in the app's own repository.
 # Change them there.
 
@@ -22,7 +26,7 @@ on:
         description: The release to check, for example v0.1.140
         required: true
       candidate:
-        description: Before publishing. The pre-release's id, and the id and checksum of each file
+        description: Before publishing. The pre-release's id, and the id, name and checksum of each file
         default: ''
       previous:
         description: After publishing. The release to update from, for example v0.1.138
@@ -37,14 +41,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  DOWNLOADS: rjaswal/fireplan-drafter-downloads
   GH_REPO: rjaswal/fireplan-drafter-downloads
   TAG: ${{ inputs.tag }}
+  # The files a pre-release must consist of; `installed.mjs assets` compares what was
+  # downloaded with it, checksum by checksum.
   CANDIDATE: ${{ inputs.candidate }}
   PREVIOUS: ${{ inputs.previous }}
   # Must give the same as `identity` in scripts/release.sh.
-  IDENTITY: '[.id, (.assets[] | "\(.id) \(.digest)")] | join(" ")'
-  # Reads the downloads repository and nothing else.
-  GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
+  IDENTITY: '[.id, (.assets[] | "\(.id) \(.name) \(.digest)")] | join(" ")'
 
 defaults:
   run:
@@ -58,14 +63,18 @@ jobs:
       latest: ${{ steps.latest.outputs.tag }}
     steps:
       - name: The tag names the pre-release that was uploaded
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag"; exit 1; }
           state=$(gh release view "$TAG" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"')
           [ "$state" = "false true" ] || { echo "::error::$TAG is not a pre-release (draft, pre-release: $state)"; exit 1; }
           [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
             { echo "::error::$TAG is not the release that was uploaded"; exit 1; }
       - name: It is newer than the latest release
         id: latest
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
         run: |
           # Only "not found" means there is no release yet; any other failure stops the check.
           if latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>problem.txt); then
@@ -90,15 +99,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
-      - name: The release is complete and is the one that was uploaded
-        run: |
-          gh release download "$TAG" -D new
-          [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
-            { echo "::error::$TAG was replaced while it was checked"; exit 1; }
-          node check/installed.mjs assets new "${TAG#v}"
+      - run: npm install --no-save --ignore-scripts playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - name: Download the pre-release
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
+        run: gh release download "$TAG" -D new
+      - name: The files are complete and are the ones that were uploaded
+        run: node check/installed.mjs assets new "${TAG#v}"
       - name: Install it
         run: node check/installed.mjs install "new/FirePlan-Drafter-Setup-${TAG#v}.exe"
+      - name: Its own key reads the downloads
+        run: node check/installed.mjs feed "$DOWNLOADS"
       - name: Start it
         run: node check/installed.mjs expect "${TAG#v}"
       - name: Import two PDFs and export a project
@@ -115,17 +126,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
-      - name: Install the latest release
+      - run: npm install --no-save --ignore-scripts playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - name: Download the latest release and the pre-release
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
         run: |
           gh release download "$LATEST" -p '*.exe' -D old
-          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${LATEST#v}.exe"
-      - name: Let it update itself to the pre-release
-        run: |
           gh release download "$TAG" -D new
-          [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
-            { echo "::error::$TAG was replaced while it was checked"; exit 1; }
-          node check/installed.mjs update "${LATEST#v}" "${TAG#v}" new
+      - name: The files are complete and are the ones that were uploaded
+        run: node check/installed.mjs assets new "${TAG#v}"
+      - name: Install the latest release
+        run: node check/installed.mjs install "old/FirePlan-Drafter-Setup-${LATEST#v}.exe"
+      - name: Let it update itself to the pre-release
+        run: node check/installed.mjs update "${LATEST#v}" "${TAG#v}" new
 
   from-github:
     if: inputs.candidate == ''
@@ -135,20 +148,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - run: npm install --no-save --ignore-scripts playwright-core@1.65.2 pdfjs-dist@5.7.284
       - name: The tag is the latest release and the other one is older
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
         run: |
           for name in "$TAG" "$PREVIOUS"; do
-            [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag: $name"; exit 1; }
+            [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag"; exit 1; }
           done
           [ "$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name)" = "$TAG" ] ||
             { echo "::error::$TAG is not the latest release"; exit 1; }
           newest=$(printf '%s\n%s\n' "${PREVIOUS#v}" "${TAG#v}" | sort -V | tail -1)
           [ "$PREVIOUS" != "$TAG" ] && [ "$newest" = "${TAG#v}" ] ||
             { echo "::error::$PREVIOUS is not older than $TAG"; exit 1; }
-      - name: Install the release before
-        run: |
-          gh release download "$PREVIOUS" -p '*.exe' -D old
-          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
+      - name: Download the release before
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
+        run: gh release download "$PREVIOUS" -p '*.exe' -D old
+      - name: Install it
+        run: node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
+      - name: Its own key reads the downloads
+        run: node check/installed.mjs feed "$DOWNLOADS"
       - name: Let it update itself from GitHub
         run: node check/installed.mjs update "${PREVIOUS#v}" "${TAG#v}"
