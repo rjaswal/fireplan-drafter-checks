@@ -1,5 +1,5 @@
 // Checks a release and an installed copy of the app. It runs on Windows runners of the public
-// releases repo (see ../.github/workflows/check.yml); scripts/release.sh copies this folder there.
+// checks repo (see ../.github/workflows/check.yml); scripts/release.sh copies this folder there.
 //
 //   node check/installed.mjs assets <folder> <version>
 //       The folder holds the installer, its blockmap and a latest.yml that describes them.
@@ -9,10 +9,11 @@
 //       Starts the app and checks the version on its start screen.
 //   node check/installed.mjs work <fixtures folder>
 //       Imports a CAD PDF and a scanned PDF, then opens a project and exports it.
-//   node check/installed.mjs update <version> <newer> <folder>
-//       Serves the release in <folder> to the installed app as its update feed, waits for the
-//       app to download it, presses "Restart to update" and checks that the app comes back by
-//       itself as <newer>. The release is not yet public at this point.
+//   node check/installed.mjs update <version> <newer> [folder]
+//       Waits for the installed app to download <newer>, presses "Restart to update" and
+//       checks that the app comes back by itself as <newer>. With a folder, the release in it
+//       is served to the app as its update feed, for a release that is not published yet;
+//       without one the app looks where it always does, in the downloads repo on GitHub.
 //
 // FPD_EXE points `expect` and `work` at another copy, for example the Mac build in dist/.
 
@@ -254,16 +255,20 @@ async function restartIntoUpdate(version, newer) {
 }
 
 async function update(version, newer, folder) {
-  const feed = await serve(path.resolve(folder))
-  // Where the installed app looks for updates: here instead of the public releases.
-  await writeFile(
-    path.join(path.dirname(INSTALLED), 'resources', 'app-update.yml'),
-    `provider: generic\nurl: ${feed.url}\nupdaterCacheDirName: fireplan-drafter-updater\n`
-  )
-  try {
+  if (folder === undefined) {
     await restartIntoUpdate(version, newer)
-  } finally {
-    feed.close()
+  } else {
+    const feed = await serve(path.resolve(folder))
+    // Where the installed app looks for updates: here instead of the downloads repo.
+    await writeFile(
+      path.join(path.dirname(INSTALLED), 'resources', 'app-update.yml'),
+      `provider: generic\nurl: ${feed.url}\nupdaterCacheDirName: fireplan-drafter-updater\n`
+    )
+    try {
+      await restartIntoUpdate(version, newer)
+    } finally {
+      feed.close()
+    }
   }
   // Stop the copy the installer started, so the one started here is the only one.
   stopApp()
@@ -333,17 +338,19 @@ async function work(fixtures) {
   await rm(out, { recursive: true, force: true })
 }
 
+// How many arguments each mode takes, as [fewest, most].
 const MODES = {
-  assets: { args: 2, run: assets },
-  install: { args: 1, run: install },
-  expect: { args: 1, run: expectVersion },
-  work: { args: 1, run: work },
-  update: { args: 3, run: update }
+  assets: { args: [2, 2], run: assets },
+  install: { args: [1, 1], run: install },
+  expect: { args: [1, 1], run: expectVersion },
+  work: { args: [1, 1], run: work },
+  update: { args: [2, 3], run: update }
 }
 
 const [mode, ...args] = process.argv.slice(2)
 try {
-  if (MODES[mode]?.args !== args.length) {
+  const [fewest, most] = MODES[mode]?.args ?? [1, 0]
+  if (args.length < fewest || args.length > most) {
     throw new Error('Usage: see the top of check/installed.mjs.')
   }
   await MODES[mode].run(...args)

@@ -1,17 +1,12 @@
-# FirePlan Drafter
+# FirePlan Drafter release checks
 
-Installers and updates for FirePlan Drafter on Windows.
+There is nothing to download here. FirePlan Drafter's installers are kept in a private
+repository.
 
-## Install
+This repository exists so that each release can be tried on Windows before it goes out: its
+`Check release` workflow installs the new release on a Windows machine, starts it, imports two
+PDFs, exports a project, and lets an installed copy of the release before update itself to the
+new one. It is public because GitHub's Windows machines are free for public repositories.
 
-1. Open the [latest release](https://github.com/rjaswal/fireplan-drafter-releases/releases/latest).
-2. Download `FirePlan-Drafter-Setup-<version>.exe` and run it.
-3. If Windows says "Windows protected your PC", choose **More info**, then **Run anyway**.
-
-The app is installed for the person signed in and needs no administrator.
-
-## Updates
-
-The app looks for a new release when it starts and every four hours after that. Once a new
-release is downloaded, a bar reads "Version … is ready" with a **Restart to update** button.
-The version is also the build number shown on the start screen and under About.
+The workflow, `check/` and the test files in `check/fixtures/` (all made up) are copied here at
+every release from the app's own repository. Change them there.

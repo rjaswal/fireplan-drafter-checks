@@ -1,11 +1,16 @@
 name: Check release
-run-name: Check ${{ inputs.tag }}
+run-name: Check ${{ inputs.tag }}${{ inputs.candidate == '' && ' from GitHub' || '' }}
 
-# A new release arrives as a pre-release, which installed copies do not take. One Windows
-# machine installs it, starts it and works in it. Another installs the latest release and lets
-# that copy update itself to the pre-release, served to it from the machine itself. Only when
-# both pass does the pre-release become the latest release, so no installed copy is offered
-# a release that has not been through an update.
+# Checks a FirePlan Drafter release on Windows. The installers are in a private repository;
+# this one is public so that its Windows machines are free, and holds no installer.
+#
+# Before a release goes out (`candidate` given): one machine installs the pre-release, starts
+# it and works in it. Another installs the latest release and lets that copy update itself to
+# the pre-release, served to it from the machine itself. The release script publishes the
+# pre-release only when both pass, and only the files named in `candidate`.
+#
+# After it went out (`previous` given): a copy of the release before it updates itself from
+# GitHub, the way the copies on staff computers do.
 #
 # This file and check/ are copied here by scripts/release.sh in the app's own repository.
 # Change them there.
@@ -14,21 +19,32 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The pre-release to check, for example v0.1.130
+        description: The release to check, for example v0.1.140
         required: true
+      candidate:
+        description: Before publishing. The pre-release's id, and the id and checksum of each file
+        default: ''
+      previous:
+        description: After publishing. The release to update from, for example v0.1.138
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
 
-# One release at a time: two at once would each take the other for the release before it.
+# One release at a time.
 concurrency:
   group: release-check
   cancel-in-progress: false
 
 env:
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
+  GH_REPO: rjaswal/fireplan-drafter-downloads
   TAG: ${{ inputs.tag }}
+  CANDIDATE: ${{ inputs.candidate }}
+  PREVIOUS: ${{ inputs.previous }}
+  # Must give the same as `identity` in scripts/release.sh.
+  IDENTITY: '[.id, (.assets[] | "\(.id) \(.digest)")] | join(" ")'
+  # Reads the downloads repository and nothing else.
+  GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
 
 defaults:
   run:
@@ -36,32 +52,35 @@ defaults:
 
 jobs:
   plan:
+    if: inputs.candidate != ''
     runs-on: ubuntu-latest
     outputs:
-      previous: ${{ steps.previous.outputs.tag }}
+      latest: ${{ steps.latest.outputs.tag }}
     steps:
-      - name: The tag names a pre-release
+      - name: The tag names the pre-release that was uploaded
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
           state=$(gh release view "$TAG" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"')
           [ "$state" = "false true" ] || { echo "::error::$TAG is not a pre-release (draft, pre-release: $state)"; exit 1; }
+          [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
+            { echo "::error::$TAG is not the release that was uploaded"; exit 1; }
       - name: It is newer than the latest release
-        id: previous
+        id: latest
         run: |
           # Only "not found" means there is no release yet; any other failure stops the check.
-          if previous=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>problem.txt); then
-            newest=$(printf '%s\n%s\n' "${previous#v}" "${TAG#v}" | sort -V | tail -1)
-            if [ "$previous" = "$TAG" ] || [ "$newest" != "${TAG#v}" ]; then
-              echo "::error::$TAG is not newer than the latest release $previous"
+          if latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>problem.txt); then
+            newest=$(printf '%s\n%s\n' "${latest#v}" "${TAG#v}" | sort -V | tail -1)
+            if [ "$latest" = "$TAG" ] || [ "$newest" != "${TAG#v}" ]; then
+              echo "::error::$TAG is not newer than the latest release $latest"
               exit 1
             fi
           elif grep -q 'HTTP 404' problem.txt; then
-            previous=""
+            latest=""
           else
             cat problem.txt
             exit 1
           fi
-          echo "tag=$previous" >> "$GITHUB_OUTPUT"
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
 
   install:
     needs: plan
@@ -72,9 +91,11 @@ jobs:
         with:
           node-version: 24
       - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
-      - name: The release is complete
+      - name: The release is complete and is the one that was uploaded
         run: |
           gh release download "$TAG" -D new
+          [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
+            { echo "::error::$TAG was replaced while it was checked"; exit 1; }
           node check/installed.mjs assets new "${TAG#v}"
       - name: Install it
         run: node check/installed.mjs install "new/FirePlan-Drafter-Setup-${TAG#v}.exe"
@@ -85,10 +106,10 @@ jobs:
 
   update:
     needs: plan
-    if: needs.plan.outputs.previous != ''
+    if: needs.plan.outputs.latest != ''
     runs-on: windows-latest
     env:
-      PREVIOUS: ${{ needs.plan.outputs.previous }}
+      LATEST: ${{ needs.plan.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -97,21 +118,37 @@ jobs:
       - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
       - name: Install the latest release
         run: |
-          gh release download "$PREVIOUS" -p '*.exe' -D old
-          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
+          gh release download "$LATEST" -p '*.exe' -D old
+          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${LATEST#v}.exe"
       - name: Let it update itself to the pre-release
         run: |
           gh release download "$TAG" -D new
-          node check/installed.mjs update "${PREVIOUS#v}" "${TAG#v}" new
+          [ "$(gh api "repos/$GH_REPO/releases/tags/$TAG" -q "$IDENTITY")" = "$CANDIDATE" ] ||
+            { echo "::error::$TAG was replaced while it was checked"; exit 1; }
+          node check/installed.mjs update "${LATEST#v}" "${TAG#v}" new
 
-  promote:
-    needs: [plan, install, update]
-    # Without a release before it there is nothing to update from, and that job is skipped.
-    if: >-
-      always() && needs.install.result == 'success' &&
-      (needs.update.result == 'success' ||
-      (needs.update.result == 'skipped' && needs.plan.outputs.previous == ''))
-    runs-on: ubuntu-latest
+  from-github:
+    if: inputs.candidate == ''
+    runs-on: windows-latest
     steps:
-      - name: Make it the latest release
-        run: gh release edit "$TAG" --prerelease=false --latest
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - name: The tag is the latest release and the other one is older
+        run: |
+          for name in "$TAG" "$PREVIOUS"; do
+            [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag: $name"; exit 1; }
+          done
+          [ "$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name)" = "$TAG" ] ||
+            { echo "::error::$TAG is not the latest release"; exit 1; }
+          newest=$(printf '%s\n%s\n' "${PREVIOUS#v}" "${TAG#v}" | sort -V | tail -1)
+          [ "$PREVIOUS" != "$TAG" ] && [ "$newest" = "${TAG#v}" ] ||
+            { echo "::error::$PREVIOUS is not older than $TAG"; exit 1; }
+      - name: Install the release before
+        run: |
+          gh release download "$PREVIOUS" -p '*.exe' -D old
+          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
+      - name: Let it update itself from GitHub
+        run: node check/installed.mjs update "${PREVIOUS#v}" "${TAG#v}"
