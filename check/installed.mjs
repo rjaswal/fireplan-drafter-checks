@@ -1,21 +1,28 @@
-// Checks an installed copy of the app. It runs on a Windows runner of the public releases repo
-// (see ../.github/workflows/check.yml); scripts/release.sh copies this folder there.
+// Checks a release and an installed copy of the app. It runs on Windows runners of the public
+// releases repo (see ../.github/workflows/check.yml); scripts/release.sh copies this folder there.
 //
+//   node check/installed.mjs assets <folder> <version>
+//       The folder holds the installer, its blockmap and a latest.yml that describes them.
 //   node check/installed.mjs install <Setup.exe>
 //       Runs the installer without questions and waits for the app to be in place.
-//   node check/installed.mjs expect <version> [--update-to <newer>]
-//       Starts the app and checks the version on its start screen. With --update-to it then
-//       waits for the app to download that release, restarts it into the update and checks the
-//       version again.
+//   node check/installed.mjs expect <version>
+//       Starts the app and checks the version on its start screen.
 //   node check/installed.mjs work <fixtures folder>
 //       Imports a CAD PDF and a scanned PDF, then opens a project and exports it.
+//   node check/installed.mjs update <version> <newer> <folder>
+//       Serves the release in <folder> to the installed app as its update feed, waits for the
+//       app to download it, presses "Restart to update" and checks that the app comes back by
+//       itself as <newer>. The release is not yet public at this point.
 //
 // FPD_EXE points `expect` and `work` at another copy, for example the Mac build in dist/.
 
 import { _electron as electron } from 'playwright-core'
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { createReadStream, existsSync, statSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -28,14 +35,10 @@ const INSTALLED = path.join(
   'FirePlan Drafter.exe'
 )
 const EXE = process.env.FPD_EXE ?? INSTALLED
+const PROCESS = 'FirePlan Drafter.exe'
 const DOWNLOAD_MS = 5 * 60_000
 const INSTALL_MS = 3 * 60_000
 const STEP_MS = 60_000
-
-function fail(message) {
-  console.error(message)
-  process.exit(1)
-}
 
 async function waitFor(what, ms, check, every = 1000) {
   const deadline = Date.now() + ms
@@ -43,27 +46,56 @@ async function waitFor(what, ms, check, every = 1000) {
     if (await check()) return
     await sleep(every)
   }
-  fail(`Timed out waiting for ${what}.`)
+  throw new Error(`Timed out waiting for ${what}.`)
 }
 
+/** The installed app's version as three numbers; Windows reports a fourth, always 0. */
 function installedVersion() {
   if (!existsSync(INSTALLED)) return ''
-  const command = `(Get-Item '${INSTALLED}').VersionInfo.ProductVersion`
-  return execFileSync('powershell', ['-NoProfile', '-Command', command], {
+  // The path goes over as data, so a quote in a user name cannot end the command.
+  const command = '(Get-Item -LiteralPath $env:FPD_APP).VersionInfo.ProductVersion'
+  const version = execFileSync('powershell', ['-NoProfile', '-Command', command], {
+    encoding: 'utf8',
+    env: { ...process.env, FPD_APP: INSTALLED }
+  })
+  return version.trim().split('.').slice(0, 3).join('.')
+}
+
+function appRunning() {
+  const list = execFileSync('tasklist', ['/FI', `IMAGENAME eq ${PROCESS}`, '/NH'], {
     encoding: 'utf8'
-  }).trim()
+  })
+  return list.includes(PROCESS)
 }
 
 function stopApp() {
   try {
-    execFileSync('taskkill', ['/IM', 'FirePlan Drafter.exe', '/F', '/T'], { stdio: 'ignore' })
+    execFileSync('taskkill', ['/IM', PROCESS, '/F', '/T'], { stdio: 'ignore' })
   } catch {
     // Not running.
   }
 }
 
+async function assets(folder, version) {
+  const setup = `FirePlan-Drafter-Setup-${version}.exe`
+  for (const name of [setup, `${setup}.blockmap`, 'latest.yml']) {
+    if (!existsSync(path.join(folder, name))) throw new Error(`The release has no ${name}.`)
+  }
+  const described = await readFile(path.join(folder, 'latest.yml'), 'utf8')
+  const field = (name) => described.match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1].trim()
+  if (field('version') !== version || field('path') !== setup) {
+    throw new Error(`latest.yml describes ${field('path')} ${field('version')}, not ${setup}.`)
+  }
+  const hash = createHash('sha512')
+  for await (const chunk of createReadStream(path.join(folder, setup))) hash.update(chunk)
+  if (hash.digest('base64') !== field('sha512')) {
+    throw new Error('latest.yml does not match the installer beside it.')
+  }
+  console.log(`Release ${version}: installer, blockmap and latest.yml agree.`)
+}
+
 async function install(setup) {
-  if (!existsSync(setup)) fail(`No installer at ${setup}.`)
+  if (!existsSync(setup)) throw new Error(`No installer at ${setup}.`)
   execFileSync(path.resolve(setup), ['/S'], { stdio: 'inherit' })
   await waitFor('the installed app', INSTALL_MS, () => existsSync(INSTALLED))
   console.log(`Installed ${installedVersion()} at ${INSTALLED}`)
@@ -89,18 +121,28 @@ async function printLog(app) {
   }
 }
 
+/** Resolves once menu commands sent to the app will be acted on. */
+async function ready(app, page) {
+  await page.getByRole('button', { name: /Open project/ }).waitFor()
+  await page.locator('html[data-menu-ready]').waitFor({ state: 'attached' })
+  await waitFor('the window', STEP_MS, () =>
+    app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible()))
+  )
+}
+
 /**
  * Runs `use` in a fresh copy of the app with its own profile folder and its file pickers
  * answered: Open gives `open`, Save gives `save`, and "unsaved changes" gets Don't Save.
  */
 async function withApp({ open = '', save = '' }, use) {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'fireplan-check-'))
-  const app = await electron.launch({
-    executablePath: EXE,
-    args: [`--user-data-dir=${profile}`],
-    timeout: STEP_MS
-  })
+  let app
   try {
+    app = await electron.launch({
+      executablePath: EXE,
+      args: [`--user-data-dir=${profile}`],
+      timeout: STEP_MS
+    })
     const page = await app.firstWindow()
     page.setDefaultTimeout(STEP_MS)
     await app.evaluate(
@@ -111,19 +153,14 @@ async function withApp({ open = '', save = '' }, use) {
       },
       { open, save }
     )
-    // A menu command sent before the page listens and the window shows is lost.
-    await page.getByRole('button', { name: /Open project/ }).waitFor()
-    await page.locator('html[data-menu-ready]').waitFor({ state: 'attached' })
-    await waitFor('the window', STEP_MS, () =>
-      app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible()))
-    )
+    await ready(app, page)
     return await use(app, page)
   } catch (error) {
-    await printLog(app)
+    if (app) await printLog(app)
     throw error
   } finally {
     // After "Restart to update" the app has already gone.
-    await app.close().catch(() => {})
+    await app?.close().catch(() => {})
     await rm(profile, { recursive: true, force: true }).catch(() => {})
   }
 }
@@ -137,8 +174,14 @@ function sendMenu(app, id) {
 
 async function startScreenVersion(page, version) {
   const text = (await page.locator('.start-screen-build').textContent()) ?? ''
-  if (!text.includes(`Version ${version},`)) fail(`The app says "${text}", expected ${version}.`)
+  if (!text.includes(`Version ${version},`)) {
+    throw new Error(`The app says "${text}", expected ${version}.`)
+  }
   console.log(`Started: ${text}`)
+}
+
+function expectVersion(version) {
+  return withApp({}, (_app, page) => startScreenVersion(page, version))
 }
 
 /** Help > Check for Updates. */
@@ -156,13 +199,38 @@ function checkForUpdates(app) {
   })
 }
 
-async function expectVersion(version, newer) {
+/** Serves the files of `folder` by name on this computer only. */
+function serve(folder) {
+  const server = createServer((request, response) => {
+    const name = path.basename(decodeURIComponent(new URL(request.url, 'http://feed').pathname))
+    const file = path.join(folder, name)
+    if (!existsSync(file)) {
+      response.writeHead(404).end()
+      return
+    }
+    response.writeHead(200, { 'content-length': statSync(file).size })
+    if (request.method === 'HEAD') response.end()
+    else createReadStream(file).pipe(response)
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () =>
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}/`,
+        close: () => {
+          server.closeAllConnections()
+          server.close()
+        }
+      })
+    )
+  })
+}
+
+/** The installed app downloads `newer`, and its button restarts it into that version. */
+async function restartIntoUpdate(version, newer) {
   await withApp({}, async (app, page) => {
     await startScreenVersion(page, version)
-    if (newer === undefined) return
     const button = page.getByRole('button', { name: 'Restart to update' })
-    // The app looks once when it starts, and just after a release GitHub can still name the
-    // one before it. Ask again the way a person would.
+    // The app looks once when it starts; ask again the way a person would.
     await waitFor(
       `version ${newer} to be downloaded`,
       DOWNLOAD_MS,
@@ -174,17 +242,33 @@ async function expectVersion(version, newer) {
       20_000
     )
     console.log(`Offered: ${await page.locator('.update-banner-text').textContent()}`)
-    // The app quits here, so the click may never get its answer.
+    // The button itself must end the app. Closing the app from here would install the update
+    // as well, and a button that does nothing would go unnoticed.
+    let gone = false
+    app.once('close', () => (gone = true))
     await button.click({ noWaitAfter: true }).catch(() => {})
+    await waitFor('the app to quit for the update', STEP_MS, () => gone)
   })
-  if (newer === undefined) return
-  await waitFor(`version ${newer} to be installed`, INSTALL_MS, () =>
-    installedVersion().startsWith(newer)
+  await waitFor(`version ${newer} to be installed`, INSTALL_MS, () => installedVersion() === newer)
+  await waitFor('the updated app to start by itself', STEP_MS, appRunning)
+}
+
+async function update(version, newer, folder) {
+  const feed = await serve(path.resolve(folder))
+  // Where the installed app looks for updates: here instead of the public releases.
+  await writeFile(
+    path.join(path.dirname(INSTALLED), 'resources', 'app-update.yml'),
+    `provider: generic\nurl: ${feed.url}\nupdaterCacheDirName: fireplan-drafter-updater\n`
   )
-  // The installer starts the app again by itself; stop that copy so ours is the only one.
-  await sleep(5000)
+  try {
+    await restartIntoUpdate(version, newer)
+  } finally {
+    feed.close()
+  }
+  // Stop the copy the installer started, so the one started here is the only one.
   stopApp()
-  await withApp({}, (_app, page) => startScreenVersion(page, newer))
+  await sleep(2000)
+  await expectVersion(newer)
   console.log(`Updated ${version} to ${newer}.`)
 }
 
@@ -201,6 +285,7 @@ async function importPdf(pdf, save) {
   })
 }
 
+/** Opens the project, exports it and returns the text of each exported page. */
 async function exportProject(project, save) {
   await withApp({ open: project, save }, async (app, page) => {
     await sendMenu(app, 'open')
@@ -208,7 +293,14 @@ async function exportProject(project, save) {
     await sendMenu(app, 'export')
     await waitFor('the exported PDF', STEP_MS, () => existsSync(save))
   })
-  return readFile(save)
+  const pdf = await getDocument({ data: new Uint8Array(await readFile(save)) }).promise
+  const pages = []
+  for (let number = 1; number <= pdf.numPages; number++) {
+    const content = await (await pdf.getPage(number)).getTextContent()
+    pages.push(content.items.map((item) => item.str ?? '').join(' '))
+  }
+  await pdf.destroy()
+  return pages
 }
 
 async function work(fixtures) {
@@ -217,29 +309,45 @@ async function work(fixtures) {
 
   const cad = await importPdf(fixture('vector-walls.pdf'), path.join(out, 'cad.fpdraft'))
   const drawn = cad.floors.reduce((sum, floor) => sum + floor.entities.length, 0)
-  if (cad.floors.length === 0 || drawn === 0) fail('The CAD PDF came in with nothing drawn.')
+  if (cad.floors.length === 0 || drawn === 0) {
+    throw new Error('The CAD PDF came in with nothing drawn.')
+  }
   console.log(`CAD PDF: ${cad.floors.length} floors, ${drawn} things drawn.`)
 
   const scan = await importPdf(fixture('scan.pdf'), path.join(out, 'scan.fpdraft'))
   if (scan.floors.length !== 1 || scan.floors[0].imagePng === '') {
-    fail('The scanned PDF came in without its page.')
+    throw new Error('The scanned PDF came in without its page.')
   }
   console.log('Scanned PDF: 1 floor with its page.')
 
-  const pdf = await exportProject(fixture('simple.fpdraft'), path.join(out, 'export.pdf'))
-  if (pdf.subarray(0, 5).toString('latin1') !== '%PDF-' || pdf.length < 2000) {
-    fail('The export is not a PDF.')
+  // simple.fpdraft: two floors of 123 Example Street.
+  const pages = await exportProject(fixture('simple.fpdraft'), path.join(out, 'export.pdf'))
+  const floors = ['Level 1 Floor Plan', 'Level 2 Floor Plan']
+  const complete = floors.every((name, index) =>
+    ['123 Example Street', 'Fire Safety Plan', name].every((text) => pages[index]?.includes(text))
+  )
+  if (pages.length !== floors.length || !complete) {
+    throw new Error(`The export is not the project's two sheets: ${JSON.stringify(pages)}`)
   }
-  console.log(`Export: a PDF of ${pdf.length} bytes.`)
+  console.log(`Export: ${pages.length} sheets with their titles.`)
   await rm(out, { recursive: true, force: true })
 }
 
-const [mode, value, flag, newer] = process.argv.slice(2)
-if (mode === 'install' && value) await install(value)
-else if (mode === 'expect' && value && (flag === undefined || (flag === '--update-to' && newer)))
-  await expectVersion(value, newer)
-else if (mode === 'work' && value) await work(value)
-else
-  fail(
-    'Usage: installed.mjs install <Setup.exe> | expect <version> [--update-to <newer>] | work <fixtures>'
-  )
+const MODES = {
+  assets: { args: 2, run: assets },
+  install: { args: 1, run: install },
+  expect: { args: 1, run: expectVersion },
+  work: { args: 1, run: work },
+  update: { args: 3, run: update }
+}
+
+const [mode, ...args] = process.argv.slice(2)
+try {
+  if (MODES[mode]?.args !== args.length) {
+    throw new Error('Usage: see the top of check/installed.mjs.')
+  }
+  await MODES[mode].run(...args)
+} catch (error) {
+  console.error(error.message)
+  process.exit(1)
+}

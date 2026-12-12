@@ -1,10 +1,11 @@
 name: Check release
 run-name: Check ${{ inputs.tag }}
 
-# A new release arrives as a pre-release, which installed copies do not take. This installs it
-# on Windows, starts it and works in it, and only then makes it the latest release. After that
-# a second machine installs the release before it and lets that copy update itself; if the
-# update fails, the new release is taken back.
+# A new release arrives as a pre-release, which installed copies do not take. One Windows
+# machine installs it, starts it and works in it. Another installs the latest release and lets
+# that copy update itself to the pre-release, served to it from the machine itself. Only when
+# both pass does the pre-release become the latest release, so no installed copy is offered
+# a release that has not been through an update.
 #
 # This file and check/ are copied here by scripts/release.sh in the app's own repository.
 # Change them there.
@@ -19,61 +20,98 @@ on:
 permissions:
   contents: write
 
+# One release at a time: two at once would each take the other for the release before it.
+concurrency:
+  group: release-check
+  cancel-in-progress: false
+
 env:
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
   TAG: ${{ inputs.tag }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  install:
-    runs-on: windows-latest
+  plan:
+    runs-on: ubuntu-latest
     outputs:
       previous: ${{ steps.previous.outputs.tag }}
-    defaults:
-      run:
-        shell: bash
+    steps:
+      - name: The tag names a pre-release
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
+          state=$(gh release view "$TAG" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"')
+          [ "$state" = "false true" ] || { echo "::error::$TAG is not a pre-release (draft, pre-release: $state)"; exit 1; }
+      - name: It is newer than the latest release
+        id: previous
+        run: |
+          # Only "not found" means there is no release yet; any other failure stops the check.
+          if previous=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>problem.txt); then
+            newest=$(printf '%s\n%s\n' "${previous#v}" "${TAG#v}" | sort -V | tail -1)
+            if [ "$previous" = "$TAG" ] || [ "$newest" != "${TAG#v}" ]; then
+              echo "::error::$TAG is not newer than the latest release $previous"
+              exit 1
+            fi
+          elif grep -q 'HTTP 404' problem.txt; then
+            previous=""
+          else
+            cat problem.txt
+            exit 1
+          fi
+          echo "tag=$previous" >> "$GITHUB_OUTPUT"
+
+  install:
+    needs: plan
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-save playwright-core@1.65.2
-      - name: The release before this one
-        id: previous
-        run: echo "tag=$(gh release view --json tagName -q .tagName || true)" >> "$GITHUB_OUTPUT"
-      - name: Install the new release
+      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - name: The release is complete
         run: |
-          gh release download "$TAG" -p '*.exe' -D new
-          node check/installed.mjs install "new/FirePlan-Drafter-Setup-${TAG#v}.exe"
+          gh release download "$TAG" -D new
+          node check/installed.mjs assets new "${TAG#v}"
+      - name: Install it
+        run: node check/installed.mjs install "new/FirePlan-Drafter-Setup-${TAG#v}.exe"
       - name: Start it
         run: node check/installed.mjs expect "${TAG#v}"
       - name: Import two PDFs and export a project
         run: node check/installed.mjs work check/fixtures
-      - name: Make it the latest release
-        run: gh release edit "$TAG" --prerelease=false --latest
 
   update:
-    needs: install
-    if: needs.install.outputs.previous != '' && needs.install.outputs.previous != inputs.tag
+    needs: plan
+    if: needs.plan.outputs.previous != ''
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
     env:
-      PREVIOUS: ${{ needs.install.outputs.previous }}
+      PREVIOUS: ${{ needs.plan.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-save playwright-core@1.65.2
-      - name: Install the release before and let it update
+      - run: npm install --no-save playwright-core@1.65.2 pdfjs-dist@5.7.284
+      - name: Install the latest release
         run: |
           gh release download "$PREVIOUS" -p '*.exe' -D old
           node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
-          node check/installed.mjs expect "${PREVIOUS#v}" --update-to "${TAG#v}"
-      - name: Take the release back
-        if: failure()
+      - name: Let it update itself to the pre-release
         run: |
-          gh release edit "$TAG" --prerelease
-          gh release edit "$PREVIOUS" --latest
+          gh release download "$TAG" -D new
+          node check/installed.mjs update "${PREVIOUS#v}" "${TAG#v}" new
+
+  promote:
+    needs: [plan, install, update]
+    # Without a release before it there is nothing to update from, and that job is skipped.
+    if: >-
+      always() && needs.install.result == 'success' &&
+      (needs.update.result == 'success' ||
+      (needs.update.result == 'skipped' && needs.plan.outputs.previous == ''))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make it the latest release
+        run: gh release edit "$TAG" --prerelease=false --latest
