@@ -1,0 +1,79 @@
+name: Check release
+run-name: Check ${{ inputs.tag }}
+
+# A new release arrives as a pre-release, which installed copies do not take. This installs it
+# on Windows, starts it and works in it, and only then makes it the latest release. After that
+# a second machine installs the release before it and lets that copy update itself; if the
+# update fails, the new release is taken back.
+#
+# This file and check/ are copied here by scripts/release.sh in the app's own repository.
+# Change them there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The pre-release to check, for example v0.1.130
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  install:
+    runs-on: windows-latest
+    outputs:
+      previous: ${{ steps.previous.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-save playwright-core@1.65.2
+      - name: The release before this one
+        id: previous
+        run: echo "tag=$(gh release view --json tagName -q .tagName || true)" >> "$GITHUB_OUTPUT"
+      - name: Install the new release
+        run: |
+          gh release download "$TAG" -p '*.exe' -D new
+          node check/installed.mjs install "new/FirePlan-Drafter-Setup-${TAG#v}.exe"
+      - name: Start it
+        run: node check/installed.mjs expect "${TAG#v}"
+      - name: Import two PDFs and export a project
+        run: node check/installed.mjs work check/fixtures
+      - name: Make it the latest release
+        run: gh release edit "$TAG" --prerelease=false --latest
+
+  update:
+    needs: install
+    if: needs.install.outputs.previous != '' && needs.install.outputs.previous != inputs.tag
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PREVIOUS: ${{ needs.install.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-save playwright-core@1.65.2
+      - name: Install the release before and let it update
+        run: |
+          gh release download "$PREVIOUS" -p '*.exe' -D old
+          node check/installed.mjs install "old/FirePlan-Drafter-Setup-${PREVIOUS#v}.exe"
+          node check/installed.mjs expect "${PREVIOUS#v}" --update-to "${TAG#v}"
+      - name: Take the release back
+        if: failure()
+        run: |
+          gh release edit "$TAG" --prerelease
+          gh release edit "$PREVIOUS" --latest

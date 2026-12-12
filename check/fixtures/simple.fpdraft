@@ -1,0 +1,185 @@
+{
+  "schema": 1,
+  "meta": {
+    "address": "123 Example Street",
+    "city": "Vancouver, BC",
+    "date": "December 2026",
+    "northDeg": 0
+  },
+  "source": {
+    "fileName": "blank.pdf",
+    "pdfBase64": "JVBERi0xLjcKJYGBgYEKCjUgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL1R5cGUgL09ialN0bQovTiA0Ci9GaXJzdCAyMAovTGVuZ3RoIDI2Mgo+PgpzdHJlYW0KeJzVUk1LxDAQvedXzNE9ZTLNNq2UwtqPiwjL4knZQ9iGpSAbSVvQf++kWRUP4lnCyyR5b/L1RgECgdaQgSlAwzYjqCohH99fHci9PbtJyPtxmOCZWYQDHIVs/HKZQYm6Ft/axs72xZ9FSgIVxZ+KffDDcnIBqr7re0SDiLlm5IjUcmwYJYN4zhwVPGYYfQWvmQwx2zHXJ+Qm5UR+1W6v+R1H1uZR0yatLtL869x4Vpf2oL/uU9ZCPvihtbODm/aWkHLFnSq1VvS04e8Izs7+/z5uvf/oL7++8IfP0d5ocnCxBlaX5cFNfgkntp11dfwvN4z2zr9x1SA3RaTBlMTFw+wHxrSODwplbmRzdHJlYW0KZW5kb2JqCgo2IDAgb2JqCjw8Ci9TaXplIDcKL1Jvb3QgMiAwIFIKL0luZm8gMyAwIFIKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL1R5cGUgL1hSZWYKL0xlbmd0aCAzNAovVyBbIDEgMiAyIF0KL0luZGV4IFsgMCA3IF0KPj4Kc3RyZWFtCnicFcQxDgAgCASwHsbdB/t3CB2K7nLZstV24pF8BkOPArAKZW5kc3RyZWFtCmVuZG9iagoKc3RhcnR4cmVmCjM4MAolJUVPRg=="
+  },
+  "floors": [
+    {
+      "id": "f1",
+      "name": "Level 1 Floor Plan",
+      "sourcePage": 1,
+      "rotation": 0,
+      "crop": {
+        "x": 0,
+        "y": 0,
+        "w": 1000,
+        "h": 700
+      },
+      "deskewDeg": 0,
+      "imagePng": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+      "width": 1000,
+      "height": 700,
+      "entities": [
+        {
+          "id": "f1-exterior",
+          "kind": "exterior",
+          "pts": [
+            {
+              "x": 100,
+              "y": 100
+            },
+            {
+              "x": 900,
+              "y": 100
+            },
+            {
+              "x": 900,
+              "y": 600
+            },
+            {
+              "x": 100,
+              "y": 600
+            }
+          ]
+        },
+        {
+          "id": "f1-wall",
+          "kind": "wall",
+          "a": {
+            "x": 500,
+            "y": 100
+          },
+          "b": {
+            "x": 500,
+            "y": 600
+          }
+        },
+        {
+          "id": "f1-door",
+          "kind": "door",
+          "hinge": {
+            "x": 500,
+            "y": 300
+          },
+          "angle": 90,
+          "width": 70,
+          "side": 1,
+          "double": false
+        },
+        {
+          "id": "f1-stair",
+          "kind": "stair",
+          "rect": {
+            "x": 120,
+            "y": 120,
+            "w": 160,
+            "h": 80
+          },
+          "treads": 8,
+          "axis": "x"
+        },
+        {
+          "id": "f1-label",
+          "kind": "label",
+          "at": {
+            "x": 300,
+            "y": 350
+          },
+          "text": "#100"
+        }
+      ]
+    },
+    {
+      "id": "f2",
+      "name": "Level 2 Floor Plan",
+      "sourcePage": 1,
+      "rotation": 0,
+      "crop": {
+        "x": 0,
+        "y": 0,
+        "w": 1000,
+        "h": 700
+      },
+      "deskewDeg": 0,
+      "imagePng": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+      "width": 1000,
+      "height": 700,
+      "entities": [
+        {
+          "id": "f2-exterior",
+          "kind": "exterior",
+          "pts": [
+            {
+              "x": 100,
+              "y": 100
+            },
+            {
+              "x": 900,
+              "y": 100
+            },
+            {
+              "x": 900,
+              "y": 600
+            },
+            {
+              "x": 100,
+              "y": 600
+            }
+          ]
+        },
+        {
+          "id": "f2-wall",
+          "kind": "wall",
+          "a": {
+            "x": 500,
+            "y": 100
+          },
+          "b": {
+            "x": 500,
+            "y": 600
+          }
+        },
+        {
+          "id": "f2-door",
+          "kind": "door",
+          "hinge": {
+            "x": 500,
+            "y": 300
+          },
+          "angle": 90,
+          "width": 70,
+          "side": 1,
+          "double": false
+        },
+        {
+          "id": "f2-stair",
+          "kind": "stair",
+          "rect": {
+            "x": 120,
+            "y": 120,
+            "w": 160,
+            "h": 80
+          },
+          "treads": 8,
+          "axis": "x"
+        },
+        {
+          "id": "f2-label",
+          "kind": "label",
+          "at": {
+            "x": 300,
+            "y": 350
+          },
+          "text": "#200"
+        }
+      ]
+    }
+  ]
+}
