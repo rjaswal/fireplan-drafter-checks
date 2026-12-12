@@ -69,6 +69,26 @@ async function install(setup) {
   console.log(`Installed ${installedVersion()} at ${INSTALLED}`)
 }
 
+/** The end of the app's own log, which says why an update did not arrive. */
+async function printLog(app) {
+  try {
+    const folders = await app.evaluate(({ app }) => [
+      app.getPath('logs'),
+      `${app.getPath('userData')}/logs`
+    ])
+    for (const folder of folders) {
+      const file = path.join(folder, 'main.log')
+      if (!existsSync(file)) continue
+      const lines = (await readFile(file, 'utf8')).split('\n')
+      console.error(`--- ${file}\n${lines.slice(-60).join('\n')}`)
+      return
+    }
+    console.error(`No log in ${folders.join(' or ')}.`)
+  } catch (error) {
+    console.error(`The log could not be read: ${error.message}`)
+  }
+}
+
 /**
  * Runs `use` in a fresh copy of the app with its own profile folder and its file pickers
  * answered: Open gives `open`, Save gives `save`, and "unsaved changes" gets Don't Save.
@@ -98,6 +118,9 @@ async function withApp({ open = '', save = '' }, use) {
       app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible()))
     )
     return await use(app, page)
+  } catch (error) {
+    await printLog(app)
+    throw error
   } finally {
     // After "Restart to update" the app has already gone.
     await app.close().catch(() => {})
