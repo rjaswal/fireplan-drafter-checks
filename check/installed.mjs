@@ -37,11 +37,11 @@ function fail(message) {
   process.exit(1)
 }
 
-async function waitFor(what, ms, check) {
+async function waitFor(what, ms, check, every = 1000) {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
     if (await check()) return
-    await sleep(1000)
+    await sleep(every)
   }
   fail(`Timed out waiting for ${what}.`)
 }
@@ -141,12 +141,38 @@ async function startScreenVersion(page, version) {
   console.log(`Started: ${text}`)
 }
 
+/** Help > Check for Updates. */
+function checkForUpdates(app) {
+  return app.evaluate(({ Menu }) => {
+    const find = (items) => {
+      for (const item of items) {
+        if (item.label === 'Check for Updates') return item
+        const inside = item.submenu ? find(item.submenu.items) : undefined
+        if (inside) return inside
+      }
+      return undefined
+    }
+    find(Menu.getApplicationMenu()?.items ?? [])?.click()
+  })
+}
+
 async function expectVersion(version, newer) {
-  await withApp({}, async (_app, page) => {
+  await withApp({}, async (app, page) => {
     await startScreenVersion(page, version)
     if (newer === undefined) return
     const button = page.getByRole('button', { name: 'Restart to update' })
-    await button.waitFor({ timeout: DOWNLOAD_MS })
+    // The app looks once when it starts, and just after a release GitHub can still name the
+    // one before it. Ask again the way a person would.
+    await waitFor(
+      `version ${newer} to be downloaded`,
+      DOWNLOAD_MS,
+      async () => {
+        if (await button.isVisible()) return true
+        await checkForUpdates(app)
+        return false
+      },
+      20_000
+    )
     console.log(`Offered: ${await page.locator('.update-banner-text').textContent()}`)
     // The app quits here, so the click may never get its answer.
     await button.click({ noWaitAfter: true }).catch(() => {})
